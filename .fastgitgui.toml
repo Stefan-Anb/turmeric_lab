@@ -1,0 +1,5 @@
+[[commands]]
+name = "Debug-Server"
+command = ".\\server\\start-server.ps1"
+description = "Lokalen Debug-Server (Port 8765) starten und TurmericLab im Browser öffnen"
+clear = true
