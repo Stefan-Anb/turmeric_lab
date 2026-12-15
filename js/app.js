@@ -2323,6 +2323,7 @@ function collectState(){
       saveAll:(typeof getRawMode==='function')?getRawMode():undefined,
       // .measure statements; `result` is transient and never stored.
       measurements:(typeof simMeasurements!=='undefined')?simMeasurements.map(function(m){var c={};for(var k in m)if(k!=='result'&&k!=='results')c[k]=m[k];return c;}):undefined,
+      script:(typeof simScript!=='undefined')?{enabled:!!simScript.enabled,code:String(simScript.code||'')}:undefined,
       probes:S.probes||[],
       powerAnalyzer:(typeof paConfig!=='undefined'&&paConfig)?paConfig:undefined
     }
@@ -2361,6 +2362,14 @@ function applyState(state,opts){
     if(typeof simMeasurements!=='undefined'){
       simMeasurements=Array.isArray(sim.measurements)?sim.measurements:[];
       simMeasurements.forEach(function(m){var n=parseInt(String(m.id||'').replace(/^m/,''),10);if(!isNaN(n)&&n>=MEASURE_NEXT_ID)MEASURE_NEXT_ID=n+1;});
+    }
+    if(typeof simScript!=='undefined'){
+      if(sim.script&&typeof sim.script==='object'){
+        simScript={enabled:!!sim.script.enabled,code:String(sim.script.code||'')};
+      }else{
+        simScript={enabled:false,code:''};
+      }
+      if(typeof renderScriptSummary==='function')renderScriptSummary();
     }
     var simDirEl2=document.getElementById('sim-directives');
     if(simDirEl2)simDirEl2.value=sim.directives||'';

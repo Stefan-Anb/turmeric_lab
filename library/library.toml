@@ -17,7 +17,7 @@
 
 [library]
 name = "TurmericLab Schematic Library"
-version = "1.4.10"   # Version der gesamten Bibliothek, bei jeder Aenderung erhoehen
+version = "1.4.11"   # Version der gesamten Bibliothek, bei jeder Aenderung erhoehen
 
 [[schematic]]
 file = "thermische_simulation.svg"
@@ -101,4 +101,10 @@ version = "1.0.0"
 file = "thyristor-softstart.svg"
 name = "Thyristor-Softstart"
 description = "Demonstration of Thyristor Softstart B2 rectifier"
+version = "1.0.0"
+
+[[schematic]]
+file = "realtime_hysteresis_regulator.svg"
+name = "Realtime Script: Hysteresis Regulator"
+description = "Simple RC two-point controller driven by a realtime JS script: onTrigger() keeps V(out) in a 4..6 V band, then at('4m') raises the setpoint to 6..8 V."
 version = "1.0.0"

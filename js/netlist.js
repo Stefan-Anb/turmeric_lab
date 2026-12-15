@@ -1017,6 +1017,9 @@ function generateNetlist(opts){
       }else if(mode==='DC'){
         var val=c.value||def.val||'1';
         line=dev+' '+net1+' '+net2+' DC '+val+(acSpec?' '+acSpec:'');
+      }else if(mode==='EXT'){
+        var eval0=(c.value!==undefined&&String(c.value).trim()!=='')?c.value:'0';
+        line=dev+' '+net1+' '+net2+' DC '+eval0+(acSpec?' '+acSpec:'')+' EXTERNAL';
       }else if(mode==='RAMP'){
         var r0=c.ramp_start||'0';
         var r1=c.ramp_end||'1';

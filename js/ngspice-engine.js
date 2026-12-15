@@ -21,6 +21,8 @@
 //   - incremental live-plot chunks (Float64Array slices, zero-copy transferable)
 // ═══════════════════════════════════════════════════
 
+import { ScriptRuntime, prepareNetlistForScript } from './ngspice-script.js';
+
 // ngspice SV_* enum values from sharedspice.h / sim.h (verified against ngspice-44.2)
 const SV_TYPE_MAP = {
   1: 'time',
@@ -176,6 +178,7 @@ export class NgSpiceEngine {
       st.vecTypes = new Array(veccount);
       st.vecNames = new Array(veccount);
       st.reBufs = new Array(veccount);
+      st.rowScratch = new Float64Array(veccount);
       st.imBufs = null;
 
       for (let i = 0; i < veccount; i++) {
@@ -239,6 +242,9 @@ export class NgSpiceEngine {
           st.vecNames[i] = normalizeVectorName(st.rawNames[i], st.vecTypes[i], isScale, st.isOp);
         }
         st.namesFinalized = true;
+        if (st.script) {
+          st.script.bindVectors(st.vecNames, st.rawNames);
+        }
       }
 
       // Grow Float64Array buffers (2x) if full
@@ -260,18 +266,23 @@ export class NgSpiceEngine {
       const idx = st.numPoints;
       for (let i = 0; i < n; i++) {
         const pv = m.getValue(vecsa + i * 4, 'i32');
-        st.reBufs[i][idx] = m.getValue(pv + 8, 'double');
+        const re = m.getValue(pv + 8, 'double');
+        st.reBufs[i][idx] = re;
+        if (st.rowScratch) st.rowScratch[i] = re;
         if (st.imBufs) {
           st.imBufs[i][idx] = m.getValue(pv + 16, 'double');
         }
       }
       st.numPoints = idx + 1;
 
-      // Track current scale value & compute real progress
+      // Track current scale value, run realtime script events & compute progress
       const scaleIdx = st.scaleIdx;
       if (scaleIdx >= 0) {
         const simX = st.reBufs[scaleIdx][idx];
         st.lastSimX = simX;
+        if (st.script && !st.isOp && !st.isComplex) {
+          st.script.onAcceptedStep(simX, st.rowScratch);
+        }
         const pct = self._computeProgress(st, simX);
         if (pct != null) st.lastPct = pct;
       }
@@ -281,7 +292,9 @@ export class NgSpiceEngine {
       // Throttled progress callback
       if (st.onProgress && (t - st.lastProgressT >= st.progressIntervalMs)) {
         st.lastProgressT = t;
-        const pct = st.lastPct != null ? st.lastPct : (st.statPct != null ? st.statPct : 0);
+        const rawPct = st.lastPct != null ? st.lastPct : (st.statPct != null ? st.statPct : 0);
+        const pct = Math.max(st.maxReportedPct || 0, rawPct);
+        st.maxReportedPct = pct;
         st.onProgress({
           pct,
           simX: st.lastSimX,
@@ -300,7 +313,37 @@ export class NgSpiceEngine {
       return 0;
     }, 'iiiii');
 
-    this._cbs = [cbChar, cbStat, cbExit, cbInit, cbData];
+    // GetVSRCData(double* ret, double time, char* name, int ident, void* user) -> int
+    const cbVSRC = m.addFunction((retPtr, time, namePtr) => {
+      const st = self._runState;
+      let val = 0;
+      if (st && st.script) {
+        const name = m.UTF8ToString(namePtr).toLowerCase();
+        val = st.script.getSourceValue(name, time);
+      } else if (st && st.initialSources) {
+        const name = m.UTF8ToString(namePtr).toLowerCase();
+        if (name in st.initialSources) val = st.initialSources[name];
+      }
+      m.setValue(retPtr, val, 'double');
+      return 0;
+    }, 'iidiii');
+
+    // GetISRCData(double* ret, double time, char* name, int ident, void* user) -> int
+    const cbISRC = m.addFunction((retPtr, time, namePtr) => {
+      const st = self._runState;
+      let val = 0;
+      if (st && st.script) {
+        const name = m.UTF8ToString(namePtr).toLowerCase();
+        val = st.script.getSourceValue(name, time);
+      } else if (st && st.initialSources) {
+        const name = m.UTF8ToString(namePtr).toLowerCase();
+        if (name in st.initialSources) val = st.initialSources[name];
+      }
+      m.setValue(retPtr, val, 'double');
+      return 0;
+    }, 'iidiii');
+
+    this._cbs = [cbChar, cbStat, cbExit, cbInit, cbData, cbVSRC, cbISRC];
 
     const rc = m.ccall(
       'ngSpice_Init',
@@ -310,6 +353,16 @@ export class NgSpiceEngine {
     );
     if (rc !== 0) {
       throw new Error('ngSpice_Init failed with rc=' + rc);
+    }
+
+    const rcSync = m.ccall(
+      'ngSpice_Init_Sync',
+      'number',
+      ['number', 'number', 'number', 'number', 'number'],
+      [cbVSRC, cbISRC, 0, 0, 0]
+    );
+    if (rcSync !== 0) {
+      throw new Error('ngSpice_Init_Sync failed with rc=' + rcSync);
     }
   }
 
@@ -453,7 +506,10 @@ export class NgSpiceEngine {
       vecTypes: [],
       vecNames: [],
       reBufs: [],
+      rowScratch: null,
       imBufs: null,
+      script: null,
+      initialSources: null,
       progressMeta: options.progressMeta || null,
       onProgress: typeof options.onProgress === 'function' ? options.onProgress : null,
       onChunk: typeof options.onChunk === 'function' ? options.onChunk : null,
@@ -468,11 +524,36 @@ export class NgSpiceEngine {
       dcOuterIdx: 0
     };
 
+    // Prepare netlist for external sources & compile optional realtime script
+    const hasScript = typeof options.script === 'string' && options.script.trim().length > 0;
+    const prep = prepareNetlistForScript(netlist, hasScript ? options.script : '');
+    const effectiveNetlist = prep.netlist;
+    st.initialSources = prep.initialSources;
+
+    if (hasScript) {
+      try {
+        st.script = new ScriptRuntime(options.script, {
+          initialSources: prep.initialSources,
+          onLog: (line) => st.infoLines.push(line)
+        });
+        if (prep.rewritten.length) {
+          st.infoLines.push('[script] External control attached to: ' + prep.rewritten.join(', '));
+        }
+      } catch (err) {
+        return {
+          result: null,
+          errs: ['Script error: ' + String(err && err.message || err)],
+          info: st.infoLines.join('\n'),
+          elapsed: nowMs() - t0
+        };
+      }
+    }
+
     this._runState = st;
 
     try {
       // Ensure trailing newline for ngspice parser
-      const src = netlist.endsWith('\n') ? netlist : (netlist + '\n');
+      const src = effectiveNetlist.endsWith('\n') ? effectiveNetlist : (effectiveNetlist + '\n');
       this._m.FS.writeFile('/circuit.cir', src);
       this._cmd('source /circuit.cir');
       if (!st.exited) {
@@ -483,6 +564,11 @@ export class NgSpiceEngine {
       st.errs.push(String(err && err.message || err));
     } finally {
       this._runState = null;
+    }
+
+    if (st.script && st.script.getError()) {
+      const serr = st.script.getError();
+      st.errs.push('Script runtime error: ' + String(serr && serr.message || serr));
     }
 
     const elapsed = nowMs() - t0;

@@ -340,6 +340,16 @@
           </div>
         </div>
       </div>
+      <div class="sim-sec" id="sim-sec-script">
+        <div class="sim-sec-hdr" onclick="toggleSimSec('script')"><span class="sim-sec-caret">▸</span>Realtime script</div>
+        <div class="sim-sec-body">
+          <label class="sim-check"><input type="checkbox" id="sim-script-enabled" onchange="onScriptEnabledToggle(this)"> Enable realtime script</label>
+          <div id="sim-script-summary" class="sim-script-summary">No script configured.</div>
+          <div class="sim-btn-row">
+            <button class="tb-btn sim-mini-btn" onclick="openScriptModal()">Edit script…</button>
+          </div>
+        </div>
+      </div>
       <div class="sim-sec" id="sim-sec-log">
         <div class="sim-sec-hdr" onclick="toggleSimSec('log')"><span class="sim-sec-caret">▸</span>NGSpice log / netlist</div>
         <div class="sim-sec-body">
@@ -407,6 +417,20 @@
   </div>
 </div>
 
+<div id="script-modal" class="modal" style="display:none">
+  <div class="modal-content script-modal-content">
+    <div class="modal-header">Realtime Simulation Script<button class="modal-close" onclick="closeScriptModal()">&times;</button></div>
+    <div id="script-modal-body" class="script-modal-body"></div>
+    <div class="report-footer script-modal-footer">
+      <button class="tb-btn" onclick="closeScriptModal()">Cancel</button>
+      <div style="display:flex;gap:8px">
+        <button class="tb-btn" onclick="saveScriptModal(false)">Save</button>
+        <button class="tb-btn script-save-run-btn" onclick="saveScriptModal(true)" title="Save script and run simulation (Ctrl+Enter)">▶ Save &amp; Run</button>
+      </div>
+    </div>
+  </div>
+</div>
+
 <script src="https://cdn.jsdelivr.net/npm/uplot@1.6.32/dist/uPlot.iife.min.js"></script>
 <script src="js/version.js"></script>
 <script src="js/components.js"></script>
@@ -415,6 +439,7 @@
 <script src="js/app.js"></script>
 <script src="js/params.js"></script>
 <script src="js/simulation.js"></script>
+<script src="js/sim-script-ui.js"></script>
 <script src="js/power-analyzer-core.js"></script>
 <script src="js/power-analyzer-ui.js"></script>
 <script src="js/power-analyzer-sim.js"></script>

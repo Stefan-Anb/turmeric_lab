@@ -826,7 +826,7 @@ const CD={
   source:{
     lbl:'SRC',val:'5V',hitW:100,hitH:60,
     props:{
-      mode:{l:'Mode',type:'enum',options:[{v:'DC',l:'DC'},{v:'AC',l:'AC'},{v:'PULSE',l:'Pulse'},{v:'RAMP',l:'Ramp'},{v:'BEHAV',l:'Behavioural'}]},
+      mode:{l:'Mode',type:'enum',options:[{v:'DC',l:'DC'},{v:'AC',l:'AC'},{v:'PULSE',l:'Pulse'},{v:'RAMP',l:'Ramp'},{v:'BEHAV',l:'Behavioural'},{v:'EXT',l:'Script (External)'}]},
       meas:{l:'Show',type:'enum',options:[{v:'V',l:'Voltage'},{v:'I',l:'Current'}]},
       label:{l:'Reference'},
       // Small-signal AC excitation for a .ac analysis. Independent of Mode above
@@ -836,7 +836,7 @@ const CD={
       ac_phase:{l:'.ac phase (deg, opt.)'},
       // DC. Labels written with a "(V)" unit are switched to "(A)" in the
       // properties panel when Show = Current (see srcUnitLabel() in app.js).
-      value:{l:'Voltage (V)',modes:['DC']},
+      value:{l:'Voltage (V)',modes:['DC','EXT']},
       // Current source only: "Load" mode like LTspice's — the source sinks its
       // current only while the + node is above the - node, so it never drags
       // the node below its own - terminal.
@@ -878,7 +878,7 @@ const CD={
       // anymore — that was redundant with this): DC:'⎓' AC:'⏦' Pulse:'⎍'
       // Behavioural:'B'. Both this and the V/I line below it are sized to
       // fit inside the r=20 circle.
-      var symChar=mode==='AC'?'⏦':(mode==='PULSE'?'⎍':(mode==='RAMP'?'⟋':(mode==='BEHAV'?'B':'⎓')));
+      var symChar=mode==='AC'?'⏦':(mode==='PULSE'?'⎍':(mode==='RAMP'?'⟋':(mode==='BEHAV'?'B':(mode==='EXT'?'JS':'⎓'))));
       var t1=TA(g,0,-9,symChar,'comp-label');t1.style.fontSize='12px';
       var t2=TA(g,0,11,meas,'comp-value');t2.style.fontSize='12px';
       // Small "+" outside the circle, close beside the + pin (pins[0], local

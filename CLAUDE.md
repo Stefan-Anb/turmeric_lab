@@ -40,7 +40,7 @@ globalen Scope teilen):
 
 ```
 js/version.js → js/components.js → js/schematic.js → js/netlist.js → js/app.js → js/params.js → js/simulation.js
-  → js/power-analyzer-core.js → js/power-analyzer-ui.js → js/power-analyzer-sim.js
+  → js/sim-script-ui.js → js/power-analyzer-core.js → js/power-analyzer-ui.js → js/power-analyzer-sim.js
 ```
 
 | Datei | Rolle |
@@ -53,7 +53,9 @@ js/version.js → js/components.js → js/schematic.js → js/netlist.js → js/
 | `js/params.js` | Parameter-Dialog (PARAMS) und ƒ-Button zum Einfügen von `{name}`; Datenmodell/Step-Logik liegen in `js/netlist.js` |
 | `js/simulation.js` | NGSpice-WASM-Anbindung (Worker-Steuerung, echter Fortschritt, Live-Plot), Plot (uPlot), Parameter-Sweeps (Run-Plan, Kurvenscharen, Measurement-Report-Plot) |
 | `js/sim-worker.js` | Dedizierter Module-Worker für die Simulation (nicht per `<script>` geladen); streamt Fortschritt und Live-Plot-Chunks per `Transferable` |
-| `js/ngspice-engine.js` | ES-Modul-Wrapper um das selbstgebaute ngspice-44.2-Shared-API-WASM (`js/wasm/spice-shared.mjs` + `.wasm`); im Worker und headless unter Node nutzbar |
+| `js/ngspice-engine.js` | ES-Modul-Wrapper um das selbstgebaute ngspice-44.2-Shared-API-WASM (`js/wasm/spice-shared.mjs` + `.wasm`) inkl. `ngSpice_Init_Sync`; im Worker und headless unter Node nutzbar |
+| `js/ngspice-script.js` | Eventbasierte Realtime-Scripting-Runtime (`at`, `every`, `onTrigger`, `onStep`, `set`, `ramp`, `source`, `v`, `i`, `sig`) + automatisches `DC 0 EXTERNAL`-Umschreiben |
+| `js/sim-script-ui.js` | Modaler Script-Editor mit Zeilennummern, Syntaxprüfung, Signal-Autovervollständigung, Event-Wizard und Cheatsheet |
 | `js/power-analyzer-core.js` | Leistungsanalysator: Messkern, portabel (kein DOM, keine App-Globals) |
 | `js/power-analyzer-ui.js` | Leistungsanalysator: Dialog, portabel (nur Core + Datenquellen-Interface) |
 | `js/power-analyzer-sim.js` | Leistungsanalysator: Anbindung an Simulation/Probes (TurmericLab-Glue) |

@@ -71,6 +71,7 @@ var simFormulas=[];        // [{name,expr,on}]
 // of one entry. `result` is transient (filled in by parseMeasurements() after
 // each run) and never persisted.
 var simMeasurements=[];
+var simScript={enabled:false,code:''}; // realtime simulation script ({enabled, code})
 var simLastInfoText='';    // last sim.getInfo() text — .measure results are parsed out of this
 var simMeasureDraft=null;  // {index, data} while the overlay is open; null otherwise
 var simMeasureActiveSigPath=null; // last-focused signal field path in the overlay, e.g. 'stat.sig'
@@ -95,6 +96,9 @@ function loadSimSettings(){
         if(!isNaN(n)&&n>=MEASURE_NEXT_ID)MEASURE_NEXT_ID=n+1;
       });
     }
+    if(st.script&&typeof st.script==='object'){
+      simScript={enabled:!!st.script.enabled,code:String(st.script.code||'')};
+    }
     if(typeof st.directives==='string'){
       var d=document.getElementById('sim-directives');
       if(d)d.value=st.directives;
@@ -113,6 +117,7 @@ function saveSimSettings(){
       measurements:simMeasurements.map(function(m){
         var c={};for(var k in m)if(k!=='result'&&k!=='results')c[k]=m[k];return c;
       }),
+      script:{enabled:!!simScript.enabled,code:String(simScript.code||'')},
       directives:d?d.value:'',saveAll:getRawMode()
     }));
   }catch(e){}
@@ -883,6 +888,7 @@ function resetSimForSchematic(resetSetup){
   simYFit=null;simYFit2=null;
   simCursors=[];
   if(typeof closeMeasureModal==='function')closeMeasureModal();
+  if(typeof closeScriptModal==='function')closeScriptModal();
   simMeasurements.forEach(function(m){delete m.result;});
   if(resetSetup){
     simAnalysis.type='tran';
@@ -891,12 +897,13 @@ function resetSimForSchematic(resetSetup){
     simAnalysis.ac={sweep:'dec',pts:'20',fstart:'1',fstop:'1Meg'};
     simFormulas=[];
     simMeasurements=[];
+    simScript={enabled:false,code:''};
     var d=document.getElementById('sim-directives');if(d)d.value='';
     saveSimSettings();
   }
   showSimPlotPlaceholder('No simulation run yet.');
   simStatus('Idle.');
-  if(simPanelOpen){renderAnalysisPanel();renderFormulaList();renderProbeList();renderMeasureList();}
+  if(simPanelOpen){renderAnalysisPanel();renderFormulaList();renderProbeList();renderMeasureList();if(typeof renderScriptSummary==='function')renderScriptSummary();}
 }
 
 // The plot pane pops up (if it wasn't already) the instant Run is pressed —
@@ -958,7 +965,8 @@ function dispatchPlanRun(token){
     token:token,
     netlist:run.netlist,
     progressMeta:buildProgressMeta(),
-    enableLivePlot:(simPlan.runs.length===1)
+    enableLivePlot:(simPlan.runs.length===1),
+    script:(simScript&&simScript.enabled&&simScript.code&&simScript.code.trim())?simScript.code:''
   });
 }
 
@@ -3326,6 +3334,7 @@ function setSimSec(id,open){
     renderFormulaList();
     renderProbeList();
     renderMeasureList();
+    if(typeof renderScriptSummary==='function')renderScriptSummary();
     setRunButtonState('ready');
     // Preload the WASM engine (worker if it works here, main thread otherwise)
     // right away instead of waiting for the first Run, so that click doesn't

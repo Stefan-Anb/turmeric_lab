@@ -1519,7 +1519,23 @@ Das frühere externe `eecircuit-engine@1.7.0` (20,3 MB JS mit Base64-WASM über 
   - Der alte Main-Thread-Fallback über `esm.sh` wurde entfernt; ohne HTTP(S)-Server (z. B. `file://`) meldet `getSimWorker()` einen klaren Hinweis.
 - **Echte Fortschrittsanzeige:** `buildProgressMeta()` in [js/simulation.js](js/simulation.js) übergibt dem Worker die Analyse-Grenzen (`.tran` `tstart..tstop`, `.ac` `fstart..fstop` linear/logarithmisch, `.dc` inkl. 2D-Sweep). Aus dem aktuellen Skalenwert in `SendData` (mit Fallback auf `SendStat`) meldet der Worker alle ~75 ms `progress`-Events an `simStatus(msg, pct)` (`--pct`) — sowohl für Einzelläufe als auch exakt kombiniert für Parameter-Sweeps. Der 90-s-Watchdog arbeitet nun als Inaktivitäts-Watchdog und wird bei jedem Fortschritt zurückgesetzt.
 - **Live-Plot während Einzelläufen:** Für Einzelläufe sendet der Worker alle ~150 ms inkrementelle `Float64Array`-Chunks (`chunk`-Messages, kopierfrei als `Transferable`) an den Main-Thread. `flushLivePlot()` zeichnet sie `requestAnimationFrame`-gedrosselt über `simPlot.setData()` mit vorab fixierter X-Achse (`[start, stop]`); nach Abschluss übernimmt wie bisher `finishRun()` mit dem vollständigen Datensatz, Formeln, `.measure`, Cursors und Power-Analyzer-Übergabe.
-- **Headless-Verifikation:** `node poc/ngspice-engine-test.mjs` testet `.op`, `.tran` (inkl. `@r1[i]`, `tstart`, `uic`), `.ac` (komplex), `.dc` (1D & 2D), `.meas`, `.subckt`, `onProgress`, `onChunk`, 15×-Sweep-Stabilität und Fehler-Recovery.
+- **Headless-Verifikation:** `node poc/ngspice-engine-test.mjs` testet `.op`, `.tran` (inkl. `@r1[i]`, `tstart`, `uic`), `.ac` (komplex), `.dc` (1D & 2D), `.meas`, `.subckt`, `onProgress`, `onChunk`, 15×-Sweep-Stabilität, Fehler-Recovery sowie alle Realtime-Script-Events.
+
+## 11c. Realtime-Scripting-Engine, Event-API & Script-Editor
+
+Über `ngSpice_Init_Sync` (`GetVSRCData` / `GetISRCData`) und `SendData` können JS-Skripte pro akzeptiertem Zeitschritt Signale lesen und Spannungs-/Stromquellen in Echtzeit steuern (ein Script pro Schaltplan, gespeichert in `localStorage` und im SVG-Export unter `sim.script`).
+
+- **Eventbasierte API ([js/ngspice-script.js](js/ngspice-script.js)):**
+  - **Signalzugriff (angezeigte Netznamen):** `v('out')`, `i('V1')` / `i('R1')`, `sig('...')`, `time()`, `signals()`.
+  - **Quellensteuerung:** `set('V1', 12)` (sofort), `ramp('V1', 12, '100u')` (linear über Dauer), `source('V1', t => ...)` (kontinuierliche Funktion).
+  - **Events:** `at('1m', fn)` (einmalig), `every('500u', fn, { start, end, count })` (zyklisch), `onTrigger('out', { level, edge: 'rising'|'falling'|'both', hysteresis, once, cooldown }, fn)` (Signaltrigger), `onStep(fn)` (jeder Zeitschritt).
+  - **Helfer:** `log(...)` (Ausgabe ins NGSpice-Log, gedeckelt auf 500 Zeilen), `state` (persistenter Zustand über Events), `parseVal('2.5m')`.
+- **Quellen-Anbindung & wichtiger ngspice-Stolperstein (`DC 0 EXTERNAL`):**
+  - Spannungs- und Stromquellen besitzen optional den Modus `EXT` (`Script (External)` in `CD.source`). Zusätzlich erkennt `prepareNetlistForScript()` automatisch alle im Script per `set`/`ramp`/`source` angesprochenen V-/I-Quellen und schreibt sie auf `EXTERNAL` um.
+  - **Wichtig:** ngspice **addiert** einen in der Netzliste angegebenen `DC <val>`-Offset auf den Rückgabewert von `GetVSRCData`/`GetISRCData`. Deshalb schreibt `prepareNetlistForScript()` der Engine gegenüber **immer `DC 0 EXTERNAL`** und speist den ursprünglichen DC-Startwert ausschließlich über `initialSources` in den Callback ein.
+- **Script-Editor-Modal ([js/sim-script-ui.js](js/sim-script-ui.js)):**
+  - Öffnet sich aus der Sidebar-Sektion *Realtime script* (`Edit script…`).
+  - Enthält einen leichtgewichtigen Codeeditor (Zeilennummern, Tab-Einrückung, Live-Syntaxprüfung, `Ctrl+Enter` für *Save & Run*), eine kontextsensitive **Autovervollständigung** (Netze, Ströme, steuerbare Quellen aus dem aktuellen Schaltplan + API-Vorschläge via `Ctrl+Space`), einen **Event-Wizard** (analog zum Measurement-Wizard mit Live-Vorschau für `at`, `every` und `onTrigger`) sowie ein **Cheatsheet** mit klickbaren Netz-/Quellen-Chips.
 
 ## 12. Probe-Modus: Senken, Power-Probe, Gleichungen
 

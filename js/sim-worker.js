@@ -45,6 +45,7 @@ self.onmessage = function (e) {
     return eng.run(msg.netlist, {
       progressMeta: msg.progressMeta || null,
       enableChunks: !!msg.enableLivePlot,
+      script: msg.script || '',
       progressIntervalMs: 75,
       chunkIntervalMs: 150,
       onProgress: (p) => {

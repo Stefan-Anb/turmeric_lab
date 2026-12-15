@@ -347,5 +347,164 @@ await test('11. Error handling & clean recovery after invalid netlist', async ()
   assert.ok(Math.abs(findVec(good.result, 'v(in)').values[0] - 3.3) < 1e-9);
 });
 
+await test('12. Realtime script: at() one-shot event + auto-EXTERNAL source rewrite', async () => {
+  const nl = [
+    '* auto-external test (plain DC source in netlist)',
+    'V1 in 0 DC 2',
+    'R1 in out 1k',
+    'C1 out 0 100n',
+    '.tran 20u 3m',
+    '.end'
+  ].join('\n');
+  const script = `
+    at('1m', (ctx) => {
+      set('V1', 10);
+      log('switched at', ctx.time);
+    });
+  `;
+  const { result, info, errs } = await engine.run(nl, { script });
+  assert.ok(result, 'result should exist, errs=' + errs.join('; '));
+  const t = result.data[0].values;
+  const vin = findVec(result, 'v(in)').values;
+  let beforeMax = -Infinity, afterMin = Infinity;
+  for (let k = 0; k < t.length; k++) {
+    if (t[k] < 0.9e-3) beforeMax = Math.max(beforeMax, vin[k]);
+    if (t[k] > 1.15e-3) afterMin = Math.min(afterMin, vin[k]);
+  }
+  assert.ok(Math.abs(beforeMax - 2) < 1e-3, 'before 1ms should be 2V, got ' + beforeMax);
+  assert.ok(Math.abs(afterMin - 10) < 1e-3, 'after 1ms should be 10V, got ' + afterMin);
+  assert.ok(info.includes('[script'), 'script log should appear in info');
+});
+
+await test('13. Realtime script: every() cyclic toggle with state and max count', async () => {
+  const nl = [
+    '* cyclic toggle test',
+    'V1 in 0 DC 0 EXTERNAL',
+    'R1 in 0 1k',
+    '.tran 20u 3m',
+    '.end'
+  ].join('\n');
+  const script = `
+    state.on = false;
+    state.fires = 0;
+    every('500u', (ctx) => {
+      state.fires++;
+      state.on = !state.on;
+      set('V1', state.on ? 5 : 0);
+      log('toggle', state.fires);
+    }, { start: '500u', count: 4 });
+  `;
+  const { result, info } = await engine.run(nl, { script });
+  assert.ok(result);
+  const t = result.data[0].values;
+  const vin = findVec(result, 'v(in)').values;
+  const atTime = (target) => {
+    for (let k = 0; k < t.length; k++) if (t[k] >= target) return vin[k];
+    return NaN;
+  };
+  assert.ok(Math.abs(atTime(0.2e-3) - 0) < 0.01, 't=0.2ms -> 0V');
+  assert.ok(Math.abs(atTime(0.7e-3) - 5) < 0.01, 't=0.7ms -> 5V');
+  assert.ok(Math.abs(atTime(1.2e-3) - 0) < 0.01, 't=1.2ms -> 0V');
+  assert.ok(Math.abs(atTime(1.7e-3) - 5) < 0.01, 't=1.7ms -> 5V');
+  assert.ok(Math.abs(atTime(2.3e-3) - 0) < 0.01, 't=2.3ms -> 0V (stopped after 4)');
+  assert.ok(info.includes('toggle 4') && !info.includes('toggle 5'));
+});
+
+await test('14. Realtime script: onTrigger() closed-loop Schmitt controller (rising + falling)', async () => {
+  const nl = [
+    '* closed-loop hysteresis regulator',
+    'V1 in 0 DC 10 EXTERNAL',
+    'R1 in out 1k',
+    'C1 out 0 1u',
+    '.tran 20u 8m uic',
+    '.end'
+  ].join('\n');
+  const script = `
+    state.hi = 0;
+    state.lo = 0;
+    onTrigger('out', { level: 6, edge: 'rising' }, () => {
+      state.hi++;
+      set('V1', 0);
+      log('HI', state.hi);
+    });
+    onTrigger('out', { level: 4, edge: 'falling' }, () => {
+      state.lo++;
+      set('V1', 10);
+      log('LO', state.lo);
+    });
+  `;
+  const { result, info } = await engine.run(nl, { script });
+  assert.ok(result);
+  assert.ok(info.includes('HI 1') && info.includes('LO 1') && info.includes('HI 2'),
+    'should oscillate multiple cycles: ' + info.split('\n').filter(l => l.includes('[script')).join(' | '));
+  const t = result.data[0].values;
+  const vout = findVec(result, 'v(out)').values;
+  let minLate = Infinity, maxLate = -Infinity;
+  for (let k = 0; k < t.length; k++) {
+    if (t[k] > 2e-3) {
+      minLate = Math.min(minLate, vout[k]);
+      maxLate = Math.max(maxLate, vout[k]);
+    }
+  }
+  assert.ok(minLate > 3.6 && maxLate < 6.4, `regulated band [${minLate.toFixed(2)}, ${maxLate.toFixed(2)}]`);
+});
+
+await test('15. Realtime script: external current source I1 + ramp()', async () => {
+  const nl = [
+    '* external current ramp',
+    'I1 0 out DC 0 EXTERNAL',
+    'R1 out 0 1k',
+    '.tran 20u 2m',
+    '.end'
+  ].join('\n');
+  const script = `
+    at('0.5m', () => ramp('I1', '10m', '1m'));
+  `;
+  const { result } = await engine.run(nl, { script });
+  assert.ok(result);
+  const t = result.data[0].values;
+  const vout = findVec(result, 'v(out)').values;
+  const atTime = (target) => {
+    for (let k = 0; k < t.length; k++) if (t[k] >= target) return vout[k];
+    return NaN;
+  };
+  assert.ok(Math.abs(atTime(0.2e-3) - 0) < 0.05, 'before ramp: 0V');
+  assert.ok(Math.abs(atTime(1.0e-3) - 5) < 0.5, 'mid ramp (~1ms): ~5V, got ' + atTime(1.0e-3));
+  assert.ok(Math.abs(atTime(1.8e-3) - 10) < 0.05, 'after ramp: 10V, got ' + atTime(1.8e-3));
+});
+
+await test('16. Realtime script: source(fn) + v() / i() signal reads', async () => {
+  const nl = [
+    '* continuous source + v/i read',
+    'V1 in 0 DC 0 EXTERNAL',
+    'R1 in 0 1k',
+    '.save all @r1[i]',
+    '.tran 10u 1m',
+    '.end'
+  ].join('\n');
+  const script = `
+    source('V1', (t) => 5 * Math.sin(2 * Math.PI * 1000 * t));
+    at('250u', () => {
+      log('MEAS', 'vin=' + v('in').toFixed(3), 'ir1=' + i('R1').toFixed(6));
+    });
+  `;
+  const { result, info } = await engine.run(nl, { script });
+  assert.ok(result);
+  const m = /MEAS vin=([0-9.-]+) ir1=([0-9.-]+)/.exec(info);
+  assert.ok(m, 'expected MEAS log line, got: ' + info);
+  assert.ok(Math.abs(parseFloat(m[1]) - 5) < 0.15, 'vin at 250u ~ 5V: ' + m[1]);
+  assert.ok(Math.abs(parseFloat(m[2]) - 0.005) < 0.0002, 'ir1 at 250u ~ 5mA: ' + m[2]);
+});
+
+await test('17. Realtime script: syntax error reported cleanly without breaking engine', async () => {
+  const nl = '* err\nV1 in 0 5\nR1 in 0 1k\n.op\n.end\n';
+  const bad = await engine.run(nl, { script: 'at("1m", () => { broken syntax !!!' });
+  assert.equal(bad.result, null);
+  assert.ok(bad.errs.some((e) => e.includes('Script error')));
+
+  const ok = await engine.run(nl);
+  assert.ok(ok.result && Math.abs(findVec(ok.result, 'v(in)').values[0] - 5) < 1e-9);
+});
+
 console.log(`\nSummary: ${passed} passed, ${failed} failed`);
 if (failed > 0) process.exit(1);
