@@ -51,7 +51,9 @@ js/version.js → js/components.js → js/schematic.js → js/netlist.js → js/
 | `js/netlist.js` | SPICE-Netzlistengenerierung |
 | `js/app.js` | Rendering, Events, Tools, Undo, Copy/Paste, Import/Export, Persistenz |
 | `js/params.js` | Parameter-Dialog (PARAMS) und ƒ-Button zum Einfügen von `{name}`; Datenmodell/Step-Logik liegen in `js/netlist.js` |
-| `js/simulation.js` | NGSpice-WASM-Anbindung, Plot (uPlot), Parameter-Sweeps (Run-Plan, Kurvenscharen, Measurement-Report-Plot) |
+| `js/simulation.js` | NGSpice-WASM-Anbindung (Worker-Steuerung, echter Fortschritt, Live-Plot), Plot (uPlot), Parameter-Sweeps (Run-Plan, Kurvenscharen, Measurement-Report-Plot) |
+| `js/sim-worker.js` | Dedizierter Module-Worker für die Simulation (nicht per `<script>` geladen); streamt Fortschritt und Live-Plot-Chunks per `Transferable` |
+| `js/ngspice-engine.js` | ES-Modul-Wrapper um das selbstgebaute ngspice-44.2-Shared-API-WASM (`js/wasm/spice-shared.mjs` + `.wasm`); im Worker und headless unter Node nutzbar |
 | `js/power-analyzer-core.js` | Leistungsanalysator: Messkern, portabel (kein DOM, keine App-Globals) |
 | `js/power-analyzer-ui.js` | Leistungsanalysator: Dialog, portabel (nur Core + Datenquellen-Interface) |
 | `js/power-analyzer-sim.js` | Leistungsanalysator: Anbindung an Simulation/Probes (TurmericLab-Glue) |
@@ -90,8 +92,9 @@ in die globale Bibliothek (`library/`, Button `TO GLOBAL` im Schematic-Library-
 Dialog). Details in DOKUMENTATION.md Kapitel 9a.
 
 oder über die Preview-Tooling-Konfiguration `.claude/launch.json` (Eintrag
-`"schematic"`, Port 8765). Automatisierte Tests gibt es nur für den Analysator-Kern
-(`node poc/pa-core-test.js`, siehe DOKUMENTATION.md Kapitel 10), sonst erfolgt die Verifikation
+`"schematic"`, Port 8765). Automatisierte Headless-Tests gibt es für die
+Simulations-Engine (`node poc/ngspice-engine-test.mjs`) und den Analysator-Kern
+(`node poc/pa-core-test.js`, siehe DOKUMENTATION.md Kapitel 10/11b), sonst erfolgt die Verifikation
 erfolgt manuell im Browser (Platzieren, Selektieren, Ziehen, Undo/Redo,
 Export/Import-Roundtrip, `NETLIST`-Button für die generierte Netzliste
 prüfen).
@@ -147,8 +150,10 @@ prüfen).
 - Deploy läuft über `.github/workflows/deploy-pages.yml` (GitHub Pages) — wird
   nicht durch lokale Änderungen ausgelöst, sondern erst nach Push auf `main`.
 - `POC-ECHTZEIT-NGSPICE.md` und `.github/workflows/build-ngspice-wasm.yml`
-  gehören zu einem separaten, noch nicht integrierten Experiment
-  (WASM-Build mit Shared-API) — siehe TODO.md.
+  dokumentieren den Build des selbstgebauten ngspice-Shared-API-WASM-Moduls
+  (inzwischen als Produktiv-Engine unter `js/wasm/` integriert; aktive
+  Echtzeit-Eingriffe via `GetVSRCData` sind als nächster Ausbauschritt
+  vorbereitet).
 - `lib/`: Beispiel-/Default-Dateien für das Custom-Component-Feature. Kein
   Laufzeit-Build-Bestandteil, wird nur per `fetch()` vom Dev-Server geladen
   (daher `file://` auch hier ungeeignet). `lib/default_components.json` wird

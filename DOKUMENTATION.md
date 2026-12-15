@@ -1,6 +1,6 @@
 # TurmericLab: Code-Review und technische Dokumentation
 
-> Stand: 2026-11-10. Diese Datei dokumentiert die Codebasis, die verwendeten
+> Stand: 2026-12-15. Diese Datei dokumentiert die Codebasis, die verwendeten
 > mathematisch-algorithmischen Prinzipien, gefundene Inkonsistenzen sowie
 > Konzepte für eine generische Netzlistengenerierung und die Einbindung von
 > NGSpice-WASM. Es werden in diesem Dokument **keine** Code-Änderungen
@@ -673,8 +673,11 @@ Vorteile:
 >   verhindert die Browser-Cache-Probleme des nackten `python -m http.server`
 >   (frueher `.claude/serve.py`, siehe Kapitel 9a).
 >
-> - **Engine:** `eecircuit-engine@1.7.0` (ngspice als WASM), lazy via
->   dynamischem `import()` von `esm.sh` beim ersten Lauf.
+> - **Engine:** Selbstgebautes `ngspice-44.2` mit Shared-Library-API als WASM
+>   ([js/wasm/spice-shared.mjs](js/wasm/spice-shared.mjs) + `.wasm`, gekapselt in
+>   [js/ngspice-engine.js](js/ngspice-engine.js) im Module-Worker
+>   [js/sim-worker.js](js/sim-worker.js), siehe Kapitel 11b). Hat das frühere
+>   CDN-basierte `eecircuit-engine@1.7.0` vollständig abgelöst.
 > - **Plot:** `uPlot@1.6.32` (≈50 KB, Zoom per Aufziehen, Pan, Live-Cursor,
 >   klickbare Legende), eingebunden per CDN-`<script>`/`<link>`.
 > - **Netzauswahl:** Im Probe-Modus (`P`) togglet ein **Klick** auf Netz oder Pin
@@ -1502,6 +1505,21 @@ gesweept, Anstiegszeit ueber R im Report-Plot).
   `.measure` kennt nur `@l1[i]` (mit dem `i(...)`-Mantel schlaegt es stumm
   fehl). `measureSigForSpice()` entfernt den Mantel in allen Signalfeldern
   der Messung, bevor die Direktive geschrieben wird.
+
+## 11b. Eigene ngspice-Shared-WASM-Engine, echter Fortschritt & Live-Plot
+
+Das frühere externe `eecircuit-engine@1.7.0` (20,3 MB JS mit Base64-WASM über `esm.sh`, reiner Batch-Modus) wurde vollständig durch das selbstgebaute `ngspice-44.2`-Shared-API-WASM ersetzt (~6,67 MB raw / ~2,16 MB gzip, kein CDN nötig, ~14× schnellerer Start, ~2× schnellere Simulation).
+
+- **Architektur (`js/ngspice-engine.js` + `js/sim-worker.js` + `js/wasm/`):**
+  - `NgSpiceEngine` in [js/ngspice-engine.js](js/ngspice-engine.js) ist ein reines ES-Modul ohne DOM-/Worker-Abhängigkeit (direkt im Module-Worker und headless in Node.js nutzbar).
+  - `SendInitData` + `ngGet_Vec_Info` ermitteln exakte `SV_*`-Typen (`time`, `frequency`, `voltage`, `current`) und normalisieren die nackten ngspice-Namen auf das bestehende `ResultType`-Format (`in` → `v(in)`, `v1#branch` → `i(v1)`, Skalenvektor immer auf Index `0`, Sonderbehandlung für `.op`).
+  - Daten werden pro Vektor in wachsenden `Float64Array`-Puffern gesammelt und beim Abschluss per `Transferable` (`ArrayBuffer`) kopierfrei an den Main-Thread übergeben.
+  - Vor jedem Lauf räumen `destroy all` + `remcirc` den WASM-Speicher auf (konstanter WASM-Heap über beliebige Sweeps). `ControlledExit` markiert das Modul zur sauberen Neuinstanziierung beim Folgelauf.
+  - `SendChar` trennt `stdout ` (für `info` und den `.measure`-Parser) und `stderr ` (`errs[]`).
+  - Der alte Main-Thread-Fallback über `esm.sh` wurde entfernt; ohne HTTP(S)-Server (z. B. `file://`) meldet `getSimWorker()` einen klaren Hinweis.
+- **Echte Fortschrittsanzeige:** `buildProgressMeta()` in [js/simulation.js](js/simulation.js) übergibt dem Worker die Analyse-Grenzen (`.tran` `tstart..tstop`, `.ac` `fstart..fstop` linear/logarithmisch, `.dc` inkl. 2D-Sweep). Aus dem aktuellen Skalenwert in `SendData` (mit Fallback auf `SendStat`) meldet der Worker alle ~75 ms `progress`-Events an `simStatus(msg, pct)` (`--pct`) — sowohl für Einzelläufe als auch exakt kombiniert für Parameter-Sweeps. Der 90-s-Watchdog arbeitet nun als Inaktivitäts-Watchdog und wird bei jedem Fortschritt zurückgesetzt.
+- **Live-Plot während Einzelläufen:** Für Einzelläufe sendet der Worker alle ~150 ms inkrementelle `Float64Array`-Chunks (`chunk`-Messages, kopierfrei als `Transferable`) an den Main-Thread. `flushLivePlot()` zeichnet sie `requestAnimationFrame`-gedrosselt über `simPlot.setData()` mit vorab fixierter X-Achse (`[start, stop]`); nach Abschluss übernimmt wie bisher `finishRun()` mit dem vollständigen Datensatz, Formeln, `.measure`, Cursors und Power-Analyzer-Übergabe.
+- **Headless-Verifikation:** `node poc/ngspice-engine-test.mjs` testet `.op`, `.tran` (inkl. `@r1[i]`, `tstart`, `uic`), `.ac` (komplex), `.dc` (1D & 2D), `.meas`, `.subckt`, `onProgress`, `onChunk`, 15×-Sweep-Stabilität und Fehler-Recovery.
 
 ## 12. Probe-Modus: Senken, Power-Probe, Gleichungen
 

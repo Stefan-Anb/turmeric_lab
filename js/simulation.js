@@ -1,21 +1,22 @@
 // ═══════════════════════════════════════════════════
 // NGSPICE SIMULATION (WASM, off the main thread) + INTERACTIVE PLOT
 //
-// Uses eecircuit-engine (ngspice compiled to WebAssembly) loaded lazily from a
-// CDN as an ES module, and uPlot for an interactive (zoom / pan / cursor /
-// legend) time- and frequency-domain plot. Net selection for the plot is driven
-// by the existing Probe mode: clicking a net or pin in probe mode toggles that
-// node into S.probes; only probed/ticked nets are plotted. The plot starts
-// empty until the user probes something, ticks a vector, or presses one of the
-// "All …" buttons — unless a previous session (or the loaded SVG) already had
-// a selection, which is carried over.
+// Uses our self-built ngspice-44.2 Shared-API WebAssembly module (js/wasm/
+// spice-shared.mjs + .wasm, wrapped by js/ngspice-engine.js) and uPlot for an
+// interactive (zoom / pan / cursor / legend) time- and frequency-domain plot.
+// Net selection for the plot is driven by the existing Probe mode: clicking a
+// net or pin in probe mode toggles that node into S.probes; only probed/ticked
+// nets are plotted. The plot starts empty until the user probes something,
+// ticks a vector, or presses one of the "All …" buttons — unless a previous
+// session (or the loaded SVG) already had a selection, which is carried over.
 //
-// The engine itself runs inside js/sim-worker.js (a dedicated Worker), not on
-// this thread — see runSimulation() and simWorkerHandleMessage() below. That
-// keeps the UI responsive during a long run and, unlike the old in-thread
-// call, lets a hung engine actually be killed (worker.terminate()) instead of
-// just abandoned. Netlist assembly still happens here: it needs S.components /
-// S.probes / the rest of the schematic state, which the worker doesn't have.
+// The engine itself runs inside js/sim-worker.js (a dedicated module Worker),
+// not on this thread — see runSimulation() and simWorkerHandleMessage() below.
+// That keeps the UI responsive during a long run, streams real per-timestep
+// progress and live-plot chunks back to the UI, and lets a hung engine
+// actually be killed (worker.terminate()) instead of just abandoned. Netlist
+// assembly still happens here: it needs S.components / S.probes / the rest of
+// the schematic state, which the worker doesn't have.
 //
 // Requires a network connection on first run to fetch the WASM engine. The
 // engine and uPlot can later be vendored locally for offline use.
@@ -272,29 +273,20 @@ function simStatus(msg,pct){
   elx.style.setProperty('--pct',(pct>0?Math.min(100,pct):0)+'%');
 }
 
-// ═══ SIMULATION WORKER (with a same-thread fallback) ═══
-// The engine (load + setNetList + runSim) normally lives entirely in
-// js/sim-worker.js. This is the main-thread side: one lazily-created worker,
-// talked to purely via postMessage. simRunToken tags each request so a reply
-// for an old, superseded run (or one that arrives after a watchdog restart)
-// is ignored.
-//
-// Module workers can't be loaded from a `file://` page in most browsers (no
-// CORS-safe way to fetch the worker script) — that failure is often silent
-// (no onerror, just no reply, ever), which used to leave the UI stuck showing
-// "Simulating…" forever with the status bar still saying "Idle.". So: if the
-// worker doesn't even answer a "preload" ping within a few seconds, or if it
-// errors out at any point, simWorkerFailed latches true and every run from
-// then on executes right here on the main thread instead (mtRunOnMainThread) —
-// functionally identical, just without the responsiveness/kill-a-hung-run
-// benefits a working worker gives.
+// ═══ SIMULATION WORKER (ngspice-shared WASM + real progress + live plot) ═══
+// The engine (js/ngspice-engine.js + js/wasm/spice-shared.wasm) runs inside
+// js/sim-worker.js (a dedicated module Worker). simRunToken tags each request
+// so a reply for an old, superseded run (or one that arrives after a watchdog
+// restart) is ignored.
 var simWorker=null;
 var simWorkerFailed=false;
 var simWorkerAlive=false;   // true once any message has ever been received
 var simRunToken=0;
-var simRunPending=null;   // {token, netlist} while a run's result hasn't arrived yet
-var simTicker=null;       // interval id for the "Simulating… (n s)" live status
-var simWatchdog=null;
+var simRunPending=null;     // {token, netlist} while a run's result hasn't arrived yet
+var simTicker=null;         // interval id for smooth elapsed-time status updates
+var simWatchdog=null;       // inactivity watchdog (reset on every progress/chunk)
+var simLastProgress=null;   // {pct, simX, points, stat} from SendData/SendStat
+var simLiveState=null;      // incremental live-plot state during a single run
 
 function getSimWorker(){
   if(simWorkerFailed)return null;
@@ -302,66 +294,308 @@ function getSimWorker(){
   try{
     simWorker=new Worker('js/sim-worker.js',{type:'module'});
   }catch(err){
-    simLog('Could not create the simulation worker ('+String(err&&err.message||err)+'); falling back to running NGSpice on this thread.',true);
+    simLog('Could not create the simulation worker ('+String(err&&err.message||err)+'). Serve TurmericLab over http(s) (e.g. .\\server\\start-server.ps1), not file://.',true);
     simWorkerFailed=true;
     return null;
   }
   simWorker.onmessage=function(e){simWorkerHandleMessage(e.data||{});};
   simWorker.onerror=function(err){
-    simLog('Simulation worker failed ('+(err&&(err.message||err.filename+':'+err.lineno)||err)+') — falling back to running NGSpice on this thread. This usually means the page was opened as a local file instead of served over http(s).',true);
-    failWorkerAndFallback();
+    var msg='Simulation worker failed ('+(err&&(err.message||err.filename+':'+err.lineno)||err)+'). Make sure TurmericLab is served over http(s), not opened via file://.';
+    simLog(msg,true);
+    simWorkerFailed=true;
+    if(simWorker){try{simWorker.terminate();}catch(e){}simWorker=null;}
+    if(simRunPending){
+      stopSimTicker();clearTimeout(simWatchdog);resetLivePlot();
+      simPlan=null;
+      simStatus('Simulation worker failed — see log.');
+      endRunUI();
+    }
   };
   return simWorker;
 }
 
-// Give up on the worker (this run and every future one) and retry whatever
-// was in flight, if anything, directly on this thread instead.
-function failWorkerAndFallback(){
-  if(simWorkerFailed)return;
-  simWorkerFailed=true;
-  if(simWorker){try{simWorker.terminate();}catch(e){}simWorker=null;}
-  if(simRunPending)mtRunOnMainThread(simRunPending.token,simRunPending.netlist);
-  else mtEnsureSim().catch(function(err){simLog('WASM preload failed: '+String(err&&err.message||err),true);});
-}
-
-// Kick the engine off (worker if it works, main thread otherwise) right away
-// instead of waiting for the first Run — see initSimSettings() below.
+// Kick the engine off in the background right away instead of waiting for the
+// first Run — see initSimSettings() below.
 function preloadSimEngine(){
   var w=getSimWorker();
-  if(!w){mtEnsureSim().catch(function(err){simLog('WASM preload failed: '+String(err&&err.message||err),true);});return;}
+  if(!w)return;
   w.postMessage({type:'preload'});
   setTimeout(function(){
     if(simWorkerAlive||simWorkerFailed)return;
-    simLog('No response from the simulation worker after 3s — assuming it cannot run here (page opened via file:// ?). Falling back to running NGSpice on this thread.',true);
-    failWorkerAndFallback();
+    simLog('No response from the simulation worker after 3 s — is the page opened via file:// instead of http(s)?',true);
   },3000);
 }
 
-// Start (or restart) the elapsed-time ticker that stands in for real progress
-// — the batch engine has no per-timestep hook to report actual progress from,
-// so "as live as possible" here means at least showing that it is still going
-// and for how long, instead of a frozen "Simulating…".
+// Build analysis bounds so the worker can compute exact 0–100 % progress from
+// SendData's current scale value (time / frequency / DC sweep) and so the live
+// plot can lock its x axis from the start.
+function buildProgressMeta(){
+  var a=simAnalysis;
+  if(a.type==='tran'){
+    return {
+      type:'tran',
+      start:parseEngNumber(a.tran.tstart)||0,
+      stop:parseEngNumber(a.tran.tstop)
+    };
+  }
+  if(a.type==='ac'){
+    return {
+      type:'ac',
+      start:parseEngNumber(a.ac.fstart),
+      stop:parseEngNumber(a.ac.fstop),
+      log:a.ac.sweep!=='lin'
+    };
+  }
+  if(a.type==='dc'){
+    var outerSteps=1;
+    if(a.dc.use2&&a.dc.src2){
+      var s2a=parseEngNumber(a.dc.start2),s2b=parseEngNumber(a.dc.stop2),st2=parseEngNumber(a.dc.step2);
+      if(isFinite(s2a)&&isFinite(s2b)&&isFinite(st2)&&st2!==0){
+        outerSteps=Math.max(1,Math.floor(Math.abs((s2b-s2a)/st2))+1);
+      }
+    }
+    return {
+      type:'dc',
+      start:parseEngNumber(a.dc.start),
+      stop:parseEngNumber(a.dc.stop),
+      outerSteps:outerSteps
+    };
+  }
+  return {type:'op'};
+}
+
+// Arm (or re-arm) the inactivity watchdog. Reset whenever real progress or
+// live-plot chunks arrive, so long active simulations aren't killed prematurely.
+function armSimWatchdog(){
+  clearTimeout(simWatchdog);
+  simWatchdog=setTimeout(function(){
+    stopSimTicker();
+    resetLivePlot();
+    simStatus('No response from NGSpice after 90 s — the engine probably hung (see the log / browser console). A fresh engine will be loaded on the next run.');
+    simLog('watchdog: no progress for 90 s, dropping the engine',true);
+    if(simWorker){simWorker.terminate();simWorker=null;}
+    simPlan=null;
+    endRunUI();
+  },90000);
+}
+
+function renderProgressStatus(){
+  var now=(typeof performance!=='undefined'?performance.now():Date.now());
+  var t0=simRunT0||now;
+  var elapsedStr=fmtEng((now-t0)/1000,2,'s');
+  var plan=simPlan,n=plan?plan.runs.length:1;
+  var p=simLastProgress;
+  var runPct=(p&&isFinite(p.pct))?Math.max(0,Math.min(100,p.pct)):null;
+
+  if(!plan||n<2){
+    if(runPct!=null){
+      var xUnit=(simAnalysis.type==='tran')?'s':((simAnalysis.type==='ac')?'Hz':'');
+      var xTxt=(p.simX!=null&&isFinite(p.simX))?(' · '+fmtEng(p.simX,3,xUnit)):'';
+      simStatus('Simulating… '+Math.round(runPct)+' %'+xTxt+' · '+elapsedStr,runPct);
+    }else if(p&&p.stat&&p.stat!=='--ready--'){
+      simStatus('Simulating… ('+p.stat+' · '+elapsedStr+')');
+    }else{
+      simStatus('Simulating… ('+elapsedStr+')');
+    }
+    return;
+  }
+
+  // Parameter sweep: combine completed runs + exact real progress of current run
+  var curFrac=(runPct!=null)?(runPct/100):0;
+  var frac=(plan.i+curFrac)/n;
+  var durs=plan.durs||[],avg=durs.length?durs.reduce(function(a,b){return a+b;},0)/durs.length:0;
+  var eta=avg?Math.max(0,(n-plan.i-curFrac)*avg):0;
+  var lbl=plan.runs[plan.i]&&plan.runs[plan.i].label;
+  simStatus('Step '+(plan.i+1)+'/'+n+' · '+Math.floor(frac*100)+' %'+
+    (eta?' · ~'+fmtEng(eta/1000,2,'s')+' left':'')+' · '+elapsedStr+(lbl?' · '+lbl:''),frac*100);
+}
+
+// Periodic elapsed-time ticker (also keeps status alive before the first
+// SendData callback arrives, e.g. during DC operating-point search).
 function startSimTicker(){
   stopSimTicker();
-  var t0=simRunT0||(typeof performance!=='undefined'?performance.now():Date.now());
-  simTicker=setInterval(function(){
-    var now=(typeof performance!=='undefined'?performance.now():Date.now());
-    var plan=simPlan,n=plan?plan.runs.length:1;
-    if(!plan||n<2){simStatus('Simulating… ('+fmtEng((now-t0)/1000,2,'s')+')');return;}
-    // The engine reports no progress inside a run, so the sweep's progress is
-    // the finished runs plus a guess for the running one from the average
-    // duration of the finished ones (capped below 100 % until it returns).
-    var durs=plan.durs||[],avg=durs.length?durs.reduce(function(a,b){return a+b;},0)/durs.length:0;
-    var cur=avg?Math.min(0.99,(now-(plan.runT0||now))/avg):0;
-    var frac=(plan.i+cur)/n;
-    var eta=avg?Math.max(0,(n-plan.i-cur)*avg):0;
-    var lbl=plan.runs[plan.i]&&plan.runs[plan.i].label;
-    simStatus('Step '+(plan.i+1)+'/'+n+' · '+Math.floor(frac*100)+' %'+
-      (eta?' · ~'+fmtEng(eta/1000,2,'s')+' left':'')+' · '+fmtEng((now-t0)/1000,2,'s')+(lbl?' · '+lbl:''),frac*100);
-  },200);
+  simTicker=setInterval(renderProgressStatus,250);
 }
 function stopSimTicker(){
   if(simTicker){clearInterval(simTicker);simTicker=null;}
+}
+
+// ═══ LIVE-PLOT STREAMING (during single runs) ═══
+function resetLivePlot(){
+  if(simLiveState&&simLiveState.rafId){
+    cancelAnimationFrame(simLiveState.rafId);
+  }
+  simLiveState=null;
+}
+
+function concatFloat64(chunks,totalLen){
+  if(chunks.length===1)return chunks[0];
+  var out=new Float64Array(totalLen);
+  var off=0;
+  for(var i=0;i<chunks.length;i++){
+    out.set(chunks[i],off);
+    off+=chunks[i].length;
+  }
+  return out;
+}
+
+function onEngineChunk(chunk){
+  if(!chunk||!chunk.xValues||!chunk.xValues.length)return;
+  if(typeof uPlot==='undefined')return;
+  armSimWatchdog();
+
+  if(!simLiveState){
+    simLiveState={
+      dataType:chunk.dataType,
+      xName:chunk.xName,
+      xType:chunk.xType,
+      xChunks:[],
+      totalLen:0,
+      vecs:chunk.vectors.map(function(v){
+        return {name:v.name,type:v.type,chunks:[]};
+      }),
+      plotReady:false,
+      dirty:false,
+      rafId:0,
+      progressMeta:buildProgressMeta()
+    };
+  }
+  var st=simLiveState;
+  st.xChunks.push(chunk.xValues);
+  st.totalLen+=chunk.xValues.length;
+  for(var i=0;i<st.vecs.length&&i<chunk.vectors.length;i++){
+    st.vecs[i].chunks.push(chunk.vectors[i].values);
+  }
+  st.dirty=true;
+  if(!st.rafId){
+    st.rafId=requestAnimationFrame(flushLivePlot);
+  }
+}
+
+function flushLivePlot(){
+  var st=simLiveState;
+  if(!st)return;
+  st.rafId=0;
+  if(!st.dirty||st.totalLen<2)return;
+  st.dirty=false;
+
+  var xVals=concatFloat64(st.xChunks,st.totalLen);
+  st.xChunks=[xVals];
+
+  var dataArr=[{name:st.xName,type:st.xType,values:xVals}];
+  for(var i=0;i<st.vecs.length;i++){
+    var merged=concatFloat64(st.vecs[i].chunks,st.totalLen);
+    st.vecs[i].chunks=[merged];
+    dataArr.push({name:st.vecs[i].name,type:st.vecs[i].type,values:merged});
+  }
+
+  // Note: live chunks already carry magnitude for complex (.ac) runs, so treat
+  // the temporary live ResultType as real for buildSeriesFromResult().
+  var liveResult={
+    header:'',
+    numVariables:dataArr.length,
+    variableNames:dataArr.map(function(d){return d.name;}),
+    numPoints:st.totalLen,
+    dataType:'real',
+    data:dataArr
+  };
+
+  if(!st.plotReady){
+    // Populate simSelection for the live plot on the very first run of a
+    // schematic (before reconcileSelection() has run in finishRun()):
+    // auto-mode picks all top-level node voltages; otherwise sync S.probes.
+    if(simSelectionAuto){
+      simSelection={};
+      for(var k=1;k<liveResult.data.length;k++){
+        var vv=liveResult.data[k],nm=String(vv.name).toLowerCase();
+        if(isTopLevelNodeVoltage(vv,nm))simSelection[nm]=true;
+      }
+    }else if(S.probes&&S.probes.length){
+      var liveMap=vectorMapOf(liveResult);
+      for(var pi=0;pi<S.probes.length;pi++){
+        var pr=S.probes[pi];
+        if(pr.kind==='Vd')continue;
+        var pkey=probeVectorKey(pr,liveMap);
+        if(pkey&&liveMap[pkey])simSelection[pkey]=true;
+      }
+    }
+    var ser=buildSeriesFromResult(liveResult);
+    if(!ser.names.length)return;
+
+    var container=document.getElementById('sim-plot');
+    if(!container)return;
+    var isFreq=(st.xType==='frequency');
+    var isComplex=(st.dataType==='complex');
+    var xUnit=isFreq?'Hz':(st.xType==='time'?'s':'');
+    var xLabel=isFreq?'Frequency':(st.xType==='time'?'Time':(st.xName||'x'));
+    simXUnit=xUnit;
+
+    var series=[{label:xLabel,value:function(u,v){return fmtEng(v,6,xUnit);}}];
+    var serKeys=ser.names.map(function(n){return String(n).toLowerCase();});
+    assignSimColors(serKeys);
+    simSeriesColor={};
+    var hasCurrent=false;
+    for(var s=0;s<ser.names.length;s++){
+      var col=simColorAssign[serKeys[s]];
+      simSeriesColor[serKeys[s]]=col;
+      var isCur=/^i\(/i.test(ser.names[s])||/^@/.test(ser.names[s]);
+      if(isCur)hasCurrent=true;
+      series.push({label:ser.names[s]+(isComplex?' |mag|':''),stroke:col,width:2,scale:isCur?'y2':'y',
+        value:function(u,v){return fmtEng(v,6);}});
+    }
+
+    // Lock the x scale to the planned [start, stop] range during live updates
+    // so curves smoothly sweep left-to-right without axis jitter.
+    var pm=st.progressMeta;
+    var xScaleOpts={time:false,distr:isFreq?3:1};
+    if(pm&&isFinite(pm.start)&&isFinite(pm.stop)&&pm.stop>pm.start&&(!isFreq||pm.start>0)){
+      xScaleOpts.range=function(){return [pm.start,pm.stop];};
+    }
+
+    var opts={
+      width:Math.max(120,container.clientWidth||600),
+      height:Math.max(60,container.clientHeight||320),
+      padding:[10,18,4,4],
+      series:series,
+      scales:{
+        x:xScaleOpts,
+        y:{range:function(u,dMin,dMax){return simAutoRange(dMin,dMax);}},
+        y2:{range:function(u,dMin,dMax){return simAutoRange(dMin,dMax);}}
+      },
+      cursor:{drag:{x:false,y:false}},
+      legend:{live:false},
+      axes:[
+        {stroke:SIM_AXIS_TEXT,font:SIM_AXIS_FONT,grid:{stroke:SIM_AXIS_GRID},ticks:{stroke:SIM_AXIS_GRID},
+         values:isFreq
+           ?function(u,ticks){return ticks.map(function(t){return fmtEng(t,4,xUnit);});}
+           :function(u,ticks){return axisValuesSI(u,ticks,'x',xUnit);}},
+        {scale:'y',stroke:SIM_AXIS_TEXT,font:SIM_AXIS_FONT,grid:{stroke:SIM_AXIS_GRID},ticks:{stroke:SIM_AXIS_GRID},
+         size:simYAxisSize,
+         values:function(u,ticks){return axisValuesSI(u,ticks,'y',hasCurrent?'V':'');}}
+      ]
+    };
+    if(hasCurrent){
+      opts.axes.push({scale:'y2',side:1,stroke:SIM_AXIS_TEXT,font:SIM_AXIS_FONT,grid:{show:false},ticks:{stroke:SIM_AXIS_GRID},
+        size:simYAxisSize,
+        values:function(u,ticks){return axisValuesSI(u,ticks,'y2','A');}});
+    }
+    container.innerHTML='';
+    if(simPlot){simPlot.destroy();simPlot=null;}
+    simPlot=new uPlot(opts,[xVals].concat(ser.datas),container);
+    st.plotReady=true;
+    st.seriesCount=ser.names.length;
+    resizeSimPlot();
+    applySignalColors();
+    return;
+  }
+
+  // Subsequent live frames: fast in-place setData()
+  if(simPlot){
+    var ser2=buildSeriesFromResult(liveResult);
+    if(ser2.names.length===st.seriesCount){
+      simPlot.setData([xVals].concat(ser2.datas));
+    }
+  }
 }
 
 function simWorkerHandleMessage(msg){
@@ -374,71 +608,35 @@ function simWorkerHandleMessage(msg){
   // newer run (or a watchdog-triggered worker restart) has already taken over.
   if(msg.token!==undefined&&msg.token!==simRunToken)return;
   if(msg.type==='status'){
-    // inside a sweep the ticker already shows step/percent — don't flash over it
     if(!(simPlan&&simPlan.runs.length>1&&simTicker))simStatus(msg.message);
     if(msg.message==='Simulating…'&&!(simPlan&&simPlan.runs.length>1&&simTicker))startSimTicker();
     return;
   }
+  if(msg.type==='progress'){
+    armSimWatchdog();
+    simLastProgress=msg;
+    renderProgressStatus();
+    return;
+  }
+  if(msg.type==='chunk'){
+    onEngineChunk(msg.chunk);
+    return;
+  }
   if(msg.type==='result'){
+    resetLivePlot();
     onEngineResult(msg.result,msg.elapsed,msg.errs,msg.info);
     return;
   }
   if(msg.type==='error'){
     stopSimTicker();
     clearTimeout(simWatchdog);
+    resetLivePlot();
     simPlan=null;
     simStatus('Simulation failed: '+msg.message);
     simLog(msg.stack||msg.message,true);
     endRunUI();
     return;
   }
-}
-
-// ═══ MAIN-THREAD FALLBACK ═══
-// Only used once the worker is known not to work in this context. Same
-// load-once-cache-the-instance shape as js/sim-worker.js's own ensureSim() —
-// duplicated rather than shared, since a worker and the main thread can't
-// share a module without extra build tooling, and this is short enough that
-// the duplication is cheaper than the alternative.
-var mtSimInstance=null;
-var mtSimStarting=null;
-function mtEnsureSim(){
-  if(mtSimInstance)return Promise.resolve(mtSimInstance);
-  if(mtSimStarting)return mtSimStarting;
-  simStatus('Loading NGSpice (WASM)…');
-  mtSimStarting=import('https://esm.sh/eecircuit-engine@1.7.0').then(function(mod){
-    var Sim=mod.Simulation||(mod.default&&mod.default.Simulation);
-    if(!Sim)throw new Error('eecircuit-engine: Simulation export not found');
-    var sim=new Sim();
-    return Promise.resolve(sim.start()).then(function(){
-      mtSimInstance=sim;
-      simStatus('NGSpice ready.');
-      return sim;
-    });
-  }).catch(function(err){mtSimStarting=null;throw err;});
-  return mtSimStarting;
-}
-function mtRunOnMainThread(token,netlist){
-  startSimTicker();
-  mtEnsureSim().then(function(sim){
-    sim.setNetList(netlist);
-    simStatus('Simulating…');
-    var t0=(typeof performance!=='undefined'?performance.now():Date.now());
-    return Promise.resolve(sim.runSim()).then(function(result){
-      var elapsed=(typeof performance!=='undefined'?performance.now():Date.now())-t0;
-      var errs=null,info=null;
-      try{errs=sim.getError&&sim.getError();info=sim.getInfo&&sim.getInfo();}catch(e){}
-      if(token!==simRunToken)return;
-      onEngineResult(result,elapsed,errs||[],info||'');
-    });
-  }).catch(function(err){
-    if(token!==simRunToken)return;
-    stopSimTicker();clearTimeout(simWatchdog);
-    simPlan=null;
-    simStatus('Simulation failed: '+(err&&err.message||err));
-    simLog(String(err&&err.stack||err),true);
-    endRunUI();
-  });
 }
 
 // ═══ ANALYSIS SETTINGS UI ═══
@@ -660,6 +858,8 @@ function setRunButtonState(state){
 function stopSimulation(){
   stopSimTicker();
   clearTimeout(simWatchdog);
+  resetLivePlot();
+  simLastProgress=null;
   simRunToken++;
   simPlan=null;
   if(simWorker){simWorker.terminate();simWorker=null;}
@@ -737,31 +937,29 @@ function stepLabel(assign){
   return parts.join(', ');
 }
 
-// Send the plan's current run to the engine (worker, or main thread as fallback).
+// Send the plan's current run to the simulation worker.
 function dispatchPlanRun(token){
   var run=simPlan.runs[simPlan.i];
   simRunPending={token:token,netlist:run.netlist};
   simPlan.runT0=(typeof performance!=='undefined'?performance.now():Date.now());
-  // A fatal ngspice error (e.g. an unknown function in a B-source) can abort
-  // the engine without ever posting a reply, which would leave the UI stuck
-  // on "Simulating…" forever. The watchdog reports that and — when the engine
-  // is running in its worker — actually kills it (terminate()), instead of
-  // just abandoning a main-thread call that has no equivalent "stop" button.
-  // A fresh worker/engine is created on the next run either way. It is re-armed
-  // for every run of a sweep: it limits one simulation, not the whole sweep.
-  clearTimeout(simWatchdog);
-  simWatchdog=setTimeout(function(){
-    stopSimTicker();
-    simStatus('No response from NGSpice after 90 s — the engine probably hung (see the log / browser console). A fresh engine will be loaded on the next run.');
-    simLog('watchdog: no result after 90 s, dropping the engine',true);
-    if(simWorker){simWorker.terminate();simWorker=null;}
-    mtSimInstance=null;mtSimStarting=null;
-    simPlan=null;
-    endRunUI();
-  },90000);
+  simLastProgress=null;
+  resetLivePlot();
+  armSimWatchdog();
   var w=getSimWorker();
-  if(w)w.postMessage({type:'run',token:token,netlist:run.netlist});
-  else mtRunOnMainThread(token,run.netlist);
+  if(!w){
+    stopSimTicker();clearTimeout(simWatchdog);
+    simPlan=null;
+    simStatus('Simulation worker unavailable — serve over http(s), not file://.');
+    endRunUI();
+    return;
+  }
+  w.postMessage({
+    type:'run',
+    token:token,
+    netlist:run.netlist,
+    progressMeta:buildProgressMeta(),
+    enableLivePlot:(simPlan.runs.length===1)
+  });
 }
 
 // One simulation of the plan has come back (worker or fallback). An ordinary run
@@ -844,8 +1042,7 @@ function showSimPlotPlaceholder(msg){
 }
 
 // Regex-parse ngspice's own "name = value" (or "name = failed") result lines
-// out of the last run's info text — .measure has no dedicated result API in
-// eecircuit-engine, this is the same text the log panel already shows.
+// out of the last run's info text (captured via SendChar stdout).
 function escapeRegExp(s){return String(s).replace(/[.*+?^${}()|[\]\\]/g,'\\$&');}
 function measureResultFromInfo(name,info){
   var re=new RegExp('^\\s*'+escapeRegExp(name)+'\\s*=\\s*(\\S+)','im');

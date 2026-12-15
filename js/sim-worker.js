@@ -1,66 +1,96 @@
 // ═══════════════════════════════════════════════════
 // NGSPICE SIMULATION WORKER
 //
-// Runs the eecircuit-engine (ngspice-WASM) load + simulate calls off the main
-// thread, so a long .tran/.ac run doesn't freeze the UI (dragging the canvas,
-// editing properties, resizing the plot, …). Netlist assembly stays on the
-// main thread (js/simulation.js) — it needs S.components/S.probes and the
-// rest of the schematic state, which don't belong here. This worker only ever
-// sees a finished netlist string in and a plain-data result object out.
+// Runs our self-built ngspice-44.2 Shared-API WASM engine off the main thread,
+// so long .tran/.ac/.dc runs never freeze the UI — while streaming real
+// simulation progress and incremental live-plot chunks back to js/simulation.js.
 //
-// Must be created as a module worker (`new Worker(url, {type:'module'})`) —
-// it uses top-level dynamic import() to fetch the engine, same as the old
-// main-thread code did.
+// Must be created as a module worker (`new Worker('js/sim-worker.js', {type:'module'})`).
 // ═══════════════════════════════════════════════════
 
-var EE_ENGINE_URL='https://esm.sh/eecircuit-engine@1.7.0';
-var simInstance=null;
-var simStarting=null;
+import { NgSpiceEngine } from './ngspice-engine.js';
 
-function ensureSim(){
-  if(simInstance)return Promise.resolve(simInstance);
-  if(simStarting)return simStarting;
-  postMessage({type:'status',message:'Loading NGSpice (WASM)…'});
-  simStarting=import(EE_ENGINE_URL).then(function(mod){
-    var Sim=mod.Simulation||(mod.default&&mod.default.Simulation);
-    if(!Sim)throw new Error('eecircuit-engine: Simulation export not found');
-    var sim=new Sim();
-    return Promise.resolve(sim.start()).then(function(){
-      simInstance=sim;
-      postMessage({type:'status',message:'NGSpice ready.'});
-      return sim;
-    });
-  }).catch(function(err){
-    simStarting=null;
+let engine = null;
+let engineStarting = null;
+
+function ensureEngine() {
+  if (engine) return Promise.resolve(engine);
+  if (engineStarting) return engineStarting;
+  postMessage({ type: 'status', message: 'Loading NGSpice (WASM)…' });
+  const eng = new NgSpiceEngine();
+  engineStarting = eng.init().then(() => {
+    engine = eng;
+    postMessage({ type: 'status', message: 'NGSpice ready.' });
+    return eng;
+  }).catch((err) => {
+    engineStarting = null;
     throw err;
   });
-  return simStarting;
+  return engineStarting;
 }
 
-self.onmessage=function(e){
-  var msg=e.data||{};
-  if(msg.type==='preload'){
-    ensureSim().catch(function(err){
-      postMessage({type:'preload-error',message:String(err&&err.message||err)});
+self.onmessage = function (e) {
+  const msg = e.data || {};
+  if (msg.type === 'preload') {
+    ensureEngine().catch((err) => {
+      postMessage({ type: 'preload-error', message: String(err && err.message || err) });
     });
     return;
   }
-  if(msg.type!=='run')return;
-  var token=msg.token;
-  ensureSim().then(function(sim){
-    sim.setNetList(msg.netlist);
-    postMessage({type:'status',message:'Simulating…',token:token});
-    var t0=(typeof performance!=='undefined'?performance.now():Date.now());
-    return Promise.resolve(sim.runSim()).then(function(result){
-      var elapsed=(typeof performance!=='undefined'?performance.now():Date.now())-t0;
-      var errs=null,info=null;
-      try{
-        errs=sim.getError&&sim.getError();
-        info=sim.getInfo&&sim.getInfo();
-      }catch(e){}
-      postMessage({type:'result',token:token,result:result,elapsed:elapsed,errs:errs||[],info:info||''});
+  if (msg.type !== 'run') return;
+
+  const token = msg.token;
+  ensureEngine().then((eng) => {
+    postMessage({ type: 'status', message: 'Simulating…', token });
+    return eng.run(msg.netlist, {
+      progressMeta: msg.progressMeta || null,
+      enableChunks: !!msg.enableLivePlot,
+      progressIntervalMs: 75,
+      chunkIntervalMs: 150,
+      onProgress: (p) => {
+        postMessage({
+          type: 'progress',
+          token,
+          pct: p.pct,
+          simX: p.simX,
+          points: p.points,
+          stat: p.stat
+        });
+      },
+      onChunk: (chunk) => {
+        // Transfer Float64Array buffers zero-copy to the main thread
+        const transfer = [chunk.xValues.buffer];
+        for (let i = 0; i < chunk.vectors.length; i++) {
+          transfer.push(chunk.vectors[i].values.buffer);
+        }
+        postMessage({ type: 'chunk', token, chunk }, transfer);
+      }
+    }).then((out) => {
+      // Transfer final Float64Array buffers zero-copy for real-valued results
+      const transfer = [];
+      if (out.result && out.result.dataType === 'real' && out.result.data) {
+        for (let i = 0; i < out.result.data.length; i++) {
+          const vals = out.result.data[i].values;
+          if (vals && vals.buffer instanceof ArrayBuffer) {
+            transfer.push(vals.buffer);
+          }
+        }
+      }
+      postMessage({
+        type: 'result',
+        token,
+        result: out.result,
+        elapsed: out.elapsed,
+        errs: out.errs || [],
+        info: out.info || ''
+      }, transfer);
     });
-  }).catch(function(err){
-    postMessage({type:'error',token:token,message:String(err&&err.message||err),stack:String(err&&err.stack||err)});
+  }).catch((err) => {
+    postMessage({
+      type: 'error',
+      token,
+      message: String(err && err.message || err),
+      stack: String(err && err.stack || err)
+    });
   });
 };
